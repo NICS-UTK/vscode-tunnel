@@ -1,0 +1,86 @@
+<%-
+  require "cgi"
+  require "erb"
+  st       = (respond_to?(:tunnel_state) ? tunnel_state : "").to_s.strip
+  code     = (respond_to?(:device_code) ? device_code : "").to_s.gsub(/[^A-Za-z0-9-]/, "").strip
+  prov     = ((respond_to?(:auth_provider) ? auth_provider : "").to_s.strip.downcase == "microsoft") ? "microsoft" : "github"
+  tun      = (respond_to?(:tunnel_name) ? tunnel_name : "").to_s.strip
+  tun      = "ood-tunnel" if tun.empty?
+  wdir     = (respond_to?(:working_dir) ? working_dir : "").to_s.strip
+  wpath    = wdir.empty? ? "" : (wdir.start_with?("/") ? wdir : "/#{wdir}")
+  enc_tun  = ERB::Util.url_encode(tun)
+  enc_dir  = wpath.split("/", -1).map { |seg| ERB::Util.url_encode(seg) }.join("/")
+  desk_url = "vscode://vscode-remote/tunnel+#{enc_tun}#{enc_dir}"
+  web_url  = "https://vscode.dev/tunnel/#{enc_tun}#{enc_dir}"
+  auth_url = prov == "microsoft" ? "https://microsoft.com/devicelogin" : "https://github.com/login/device"
+  auth_lbl = prov == "microsoft" ? "Open Microsoft Device Login" : "Open GitHub Device Login"
+  prov_lbl = prov.upcase
+-%>
+<div class="card mb-3 vscode-tunnel-panel">
+  <div class="card-header">
+    <strong><i class="fas fa-code"></i> Visual Studio Code Remote Tunnel</strong>
+  </div>
+  <div class="card-body py-3">
+<%- if st == "READY" || st == "ALREADY_AUTHED" -%>
+  <div class="text-center">
+    <div class="alert alert-success mb-3">
+      <i class="fas fa-check-circle"></i> <strong>VS Code Tunnel Ready</strong> &mdash; Tunnel Name: <code><%= CGI.escapeHTML(tun) %></code>
+    </div>
+    <div class="d-flex justify-content-center align-items-center flex-wrap my-2" style="gap:12px;">
+      <a href="<%= CGI.escapeHTML(desk_url) %>" class="btn btn-primary btn-lg font-weight-bold fw-bold mr-2 me-2 shadow-sm"><i class="fas fa-desktop"></i> Open in Desktop IDE</a>
+      <a href="<%= CGI.escapeHTML(web_url) %>" target="_blank" rel="noopener noreferrer" class="btn btn-outline-secondary btn-lg font-weight-bold fw-bold shadow-sm"><i class="fas fa-globe"></i> Open in Browser (vscode.dev)</a>
+    </div>
+    <p class="small text-muted mt-2 mb-1">Requires the <strong>Remote - Tunnels</strong> extension in local VS Code, signed in with the same <strong><%= CGI.escapeHTML(prov_lbl) %></strong> account.</p>
+    <p class="small text-muted mb-1"><strong>Manual Desktop fallback:</strong> In VS Code click the <strong>Accounts</strong> icon &rarr; <strong>Turn on Remote Tunnel Access</strong>, then open <strong>Remote Explorer</strong> &rarr; <strong>Tunnels</strong> &rarr; select <code><%= CGI.escapeHTML(tun) %></code>.</p>
+    <p class="small text-muted mb-0"><i class="fas fa-info-circle"></i> Closing VS Code does not end this batch job; click <strong>Delete</strong> on this session card when finished to release cluster resources.</p>
+  </div>
+<%- elsif st == "WAITING_AUTH" && !code.empty? -%>
+  <div class="text-center">
+    <div class="alert alert-info mb-3">
+      <i class="fas fa-lock"></i> <strong>One-Time Device Verification Required (<%= CGI.escapeHTML(prov_lbl) %>)</strong>
+    </div>
+    <p class="small text-muted mb-2">Select and copy the verification code below, then open the login portal:</p>
+    <div class="d-flex justify-content-center align-items-center mb-3">
+      <input type="text" readonly value="<%= CGI.escapeHTML(code) %>" aria-label="Device verification code" class="form-control form-control-lg text-center font-weight-bold fw-bold" style="max-width:260px;font-size:22px;font-family:monospace;letter-spacing:2px;user-select:all;">
+    </div>
+    <div class="mb-3">
+      <a href="<%= CGI.escapeHTML(auth_url) %>" target="_blank" rel="noopener noreferrer" class="btn btn-warning btn-lg font-weight-bold fw-bold shadow-sm"><i class="fas fa-external-link-alt"></i> <%= CGI.escapeHTML(auth_lbl) %></a>
+    </div>
+    <p class="small text-muted mb-0"><i class="fas fa-sync fa-spin"></i> Waiting for login flow to complete (this card updates automatically)...</p>
+  </div>
+<%- elsif st == "STARTING_TUNNEL" -%>
+  <div class="alert alert-info mb-0 text-center">
+    <i class="fas fa-spinner fa-spin"></i> Registering tunnel <code><%= CGI.escapeHTML(tun) %></code> with relay service...
+  </div>
+<%- elsif st == "DATA_DIR_ERROR" -%>
+  <div class="alert alert-danger mb-0">
+    <h5><i class="fas fa-times-circle"></i> Storage Directory Error</h5>
+    <p class="mb-0">Unable to create or secure the VS Code state/data directory (check filesystem path, permissions, and disk/inode quota in <code>output.log</code>).</p>
+  </div>
+<%- elsif st == "MODULE_ERROR" -%>
+  <div class="alert alert-danger mb-0">
+    <h5><i class="fas fa-times-circle"></i> Module Load Failed</h5>
+    <p class="mb-0">One or more requested environment modules could not be loaded on the compute node. Check <code>output.log</code> in the session directory and verify module names.</p>
+  </div>
+<%- elsif st == "CLI_MISSING_ERROR" -%>
+  <div class="alert alert-danger mb-0">
+    <h5><i class="fas fa-times-circle"></i> VS Code CLI Not Found</h5>
+    <p class="mb-0">The <code>code</code> CLI binary was not found on <code>PATH</code> and could not be downloaded. Specify a VS Code module, enable CLI auto-download, or pre-stage the standalone CLI under <code>~/.vscode/cli-bin/</code>.</p>
+  </div>
+<%- elsif st == "TIMEOUT_ERROR" || st == "AUTH_FAILED" -%>
+  <div class="alert alert-danger mb-0">
+    <h5><i class="fas fa-times-circle"></i> Authentication Failed</h5>
+    <p class="mb-0">Device-code verification timed out, was declined, or was blocked by institutional tenant policy. Check <code>raw_login.log</code> in the session directory (or try GitHub sign-in if Microsoft device login is blocked).</p>
+  </div>
+<%- elsif st == "TUNNEL_ERROR" -%>
+  <div class="alert alert-danger mb-0">
+    <h5><i class="fas fa-times-circle"></i> Tunnel Startup Error</h5>
+    <p class="mb-0">The <code>code tunnel</code> process exited or timed out during startup. Check <code>tunnel.log</code> in the session directory.</p>
+  </div>
+<%- else -%>
+  <div class="alert alert-info mb-0 text-center">
+    <i class="fas fa-spinner fa-spin"></i> Preparing VS Code CLI environment on compute node...
+  </div>
+<%- end -%>
+  </div>
+</div>

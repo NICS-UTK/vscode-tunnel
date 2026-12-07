@@ -1,0 +1,15 @@
+# Editor & OS files
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local test / runtime artifacts & OOD local sub-app overrides
+*.bak
+local/
+connection.yml
+raw_login.log
+tunnel.log

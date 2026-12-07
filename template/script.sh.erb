@@ -1,0 +1,566 @@
+#!/usr/bin/env bash
+<%- require "shellwords" -%>
+
+# Use an owner-only umask while creating credential and state files. The user's
+# original umask is restored before 'code tunnel' starts so files created from
+# VS Code keep the site's normal (e.g. group-shared) permissions.
+ORIG_UMASK=$(umask)
+umask 077
+
+# Lock down OOD's staged job output directory so logs containing one-time device
+# verification codes (raw_login.log, tunnel.log, connection.yml) cannot be read
+# by other users on clusters with permissive default site umasks.
+STAGED_ROOT="$PWD"
+chmod 0700 "$STAGED_ROOT" 2>/dev/null || true
+
+# Values exported by before.sh only seed connection.yml; keep them out of the
+# environment inherited by VS Code terminals.
+unset tunnel_state device_code auth_provider tunnel_name working_dir
+
+# Credential storage for the VS Code CLI:
+# - Force file storage so the token lives in --cli-data-dir (never in a node-local
+#   desktop keyring that other compute nodes cannot read).
+# - Store the token as plain JSON. Release builds otherwise obfuscate it with the
+#   compute node's hostname as the key, so a login made on one node is unreadable
+#   on the next node and users would be asked to log in again on every new node.
+#   The hostname is not a secret, so this adds no real protection; the token file
+#   remains mode 0600 inside a 0700 directory.
+export VSCODE_CLI_USE_FILE_KEYCHAIN=1
+export VSCODE_CLI_DISABLE_KEYCHAIN_ENCRYPT=1
+
+# -----------------------------------------------------------------------------
+# Tunable Timeouts & Limits
+# -----------------------------------------------------------------------------
+# Max seconds to wait for Open OnDemand's wrapper to write initial connection.yml
+CONN_FILE_WAIT_SECS=5
+# Max seconds to wait for 'code tunnel user login' to emit a one-time device code
+AUTH_CODE_TIMEOUT_SECS=60
+# Max seconds to wait for 'code tunnel' to register with the relay when pre-authenticated
+TUNNEL_READY_TIMEOUT_SECS=90
+# Max seconds (15-minute OAuth code lifetime) to wait if token refresh requires re-login
+REAUTH_READY_TIMEOUT_SECS=900
+# Interval in seconds between active session heartbeat timestamp updates
+HEARTBEAT_INTERVAL_SECS=60
+# Age in minutes after which an inactive CLI sandbox directory is considered stale
+STALE_HEARTBEAT_MINS=5
+# Maximum character length permitted by VS Code CLI for tunnel names
+TUNNEL_NAME_MAX_LEN=20
+# Network timeouts for standalone CLI download on firewalled compute nodes
+CURL_CONNECT_TIMEOUT_SECS=15
+CURL_MAX_TIME_SECS=120
+
+# -----------------------------------------------------------------------------
+# Form Inputs & Runtime Paths
+# -----------------------------------------------------------------------------
+RAW_WORKING_DIR=<%= context.working_dir.to_s.strip.shellescape %>
+RAW_DATA_DIR=<%= context.data_dir.to_s.strip.shellescape %>
+RAW_PROVIDER=<%= context.auth_provider.to_s.strip.downcase.shellescape %>
+RAW_TUNNEL_INPUT=<%= context.tunnel_name.to_s.strip.shellescape %>
+VSCODE_MODULE=<%= context.vscode_module.to_s.strip.shellescape %>
+EXTRA_MODULES=<%= context.extra_modules.to_s.strip.shellescape %>
+AUTO_DOWNLOAD_CLI=<%= context.auto_download_cli.to_s.strip.shellescape %>
+ALLOC_CORES=<%= context.num_cores.to_s.strip.shellescape %>
+[ -z "$AUTO_DOWNLOAD_CLI" ] && AUTO_DOWNLOAD_CLI="1"
+
+# Enforce site-level download prohibition if configured via environment
+case "${OOD_VSCODE_ALLOW_CLI_DOWNLOAD:-true}" in
+  0|false|FALSE|no|NO|off|OFF) AUTO_DOWNLOAD_CLI="0" ;;
+esac
+
+if [ -z "$RAW_WORKING_DIR" ]; then
+  WORKING_DIR="$HOME"
+elif [ -d "$RAW_WORKING_DIR" ]; then
+  WORKING_DIR="$RAW_WORKING_DIR"
+elif [ -f "$RAW_WORKING_DIR" ]; then
+  WORKING_DIR=$(dirname "$RAW_WORKING_DIR")
+else
+  echo "$(date): WARNING: Requested working directory '${RAW_WORKING_DIR}' not found on node; falling back to HOME."
+  WORKING_DIR="$HOME"
+fi
+
+if [ "$RAW_PROVIDER" = "microsoft" ]; then
+  AUTH_PROVIDER="microsoft"
+else
+  AUTH_PROVIDER="github"
+fi
+if [ -n "${OOD_VSCODE_AUTH_PROVIDERS:-}" ]; then
+  ALLOWED_PROVIDERS_LC=",$(printf '%s' "${OOD_VSCODE_AUTH_PROVIDERS}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]'),"
+  if [[ "$ALLOWED_PROVIDERS_LC" != *",${AUTH_PROVIDER},"* ]]; then
+    if [[ "$ALLOWED_PROVIDERS_LC" == *",github,"* ]]; then
+      AUTH_PROVIDER="github"
+    elif [[ "$ALLOWED_PROVIDERS_LC" == *",microsoft,"* ]]; then
+      AUTH_PROVIDER="microsoft"
+    fi
+  fi
+fi
+
+CONN_FILE="${STAGED_ROOT}/connection.yml"
+
+# Resolve optional scratch/work data root to keep multi-GB VS Code Server binaries,
+# extensions, and tens of thousands of inodes off strict $HOME quotas.
+EFFECTIVE_DATA_ROOT="${RAW_DATA_DIR:-${VSCODE_DATA_DIR:-}}"
+DATA_STORAGE_ROOT=""
+if [ -n "$EFFECTIVE_DATA_ROOT" ]; then
+  case "$EFFECTIVE_DATA_ROOT" in
+    */.vscode|*/.vscode-tunnel) DATA_STORAGE_ROOT="$EFFECTIVE_DATA_ROOT" ;;
+    *)                          DATA_STORAGE_ROOT="${EFFECTIVE_DATA_ROOT%/}/.vscode-tunnel" ;;
+  esac
+fi
+
+MASTER_CLI_DIR="${VSCODE_CLI_MASTER_DIR:-$HOME/.vscode/cli-master}"
+if [ -n "$DATA_STORAGE_ROOT" ]; then
+  ACTIVE_DIR="${VSCODE_CLI_ACTIVE_DIR:-${DATA_STORAGE_ROOT}/cli-active}"
+  CLI_BIN_BASE="${VSCODE_CLI_BIN_DIR:-${DATA_STORAGE_ROOT}/cli-bin}"
+  SERVER_DATA_DIR="${VSCODE_SERVER_DATA_DIR:-${DATA_STORAGE_ROOT}/server-data}"
+  EXTENSIONS_DIR="${VSCODE_EXTENSIONS_DIR:-${DATA_STORAGE_ROOT}/extensions}"
+else
+  ACTIVE_DIR="${VSCODE_CLI_ACTIVE_DIR:-$HOME/.vscode/cli-active}"
+  CLI_BIN_BASE="${VSCODE_CLI_BIN_DIR:-$HOME/.vscode/cli-bin}"
+  SERVER_DATA_DIR="${VSCODE_SERVER_DATA_DIR:-}"
+  EXTENSIONS_DIR="${VSCODE_EXTENSIONS_DIR:-}"
+fi
+
+# Namespace auto-downloaded CLI binaries by CPU architecture so heterogeneous
+# clusters sharing $HOME or $SCRATCH across x86_64 and ARM64 (e.g., GH200) nodes
+# never hit 'Exec format error'.
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64)
+    ARCH_DIR="x64"
+    VSCODE_TARGET="cli-alpine-x64"
+    ;;
+  aarch64|arm64)
+    ARCH_DIR="arm64"
+    VSCODE_TARGET="cli-alpine-arm64"
+    ;;
+  *)
+    ARCH_DIR="$ARCH"
+    VSCODE_TARGET=""
+    ;;
+esac
+CLI_BIN_DIR="${CLI_BIN_BASE}/${ARCH_DIR}"
+
+RAW_JOB_ID="${SLURM_JOB_ID:-${PBS_JOBID:-${LSB_JOBID:-${JOB_ID:-$$}}}}"
+# PBS/Torque job IDs carry the server name (e.g. 12345.pbs01); keep the numeric part
+RAW_JOB_ID="${RAW_JOB_ID%%.*}"
+SAFE_JOB_ID="$(printf '%s' "$RAW_JOB_ID" | sed 's/[^A-Za-z0-9_-]/_/g')"
+CURRENT_CLI_DIR="${ACTIVE_DIR}/${SAFE_JOB_ID}"
+
+CUSTOM_TUNNEL_SET=0
+if [ -n "$RAW_TUNNEL_INPUT" ]; then
+  CUSTOM_TUNNEL_SET=1
+  TUNNEL_BASE="$RAW_TUNNEL_INPUT"
+else
+  TUNNEL_PREFIX="${OOD_VSCODE_TUNNEL_PREFIX:-ood}"
+  TUNNEL_BASE="${TUNNEL_PREFIX}-${USER}"
+fi
+TUNNEL_CLEAN=$(printf '%s' "$TUNNEL_BASE" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/-+/-/g; s/^-+//; s/-+$//')
+TUNNEL_NAME=$(printf '%s' "$TUNNEL_CLEAN" | cut -c1-"$TUNNEL_NAME_MAX_LEN" | sed -E 's/-+$//')
+[ -z "$TUNNEL_NAME" ] && TUNNEL_NAME="ood-tunnel"
+
+yaml_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+write_state() {
+  local status="$1"
+  local code="${2:-}"
+  local tmp_conn="${CONN_FILE}.tmp"
+  local esc_status esc_code esc_provider esc_tunnel esc_workdir esc_host
+
+  esc_status=$(yaml_escape "$status")
+  esc_code=$(yaml_escape "$code")
+  esc_provider=$(yaml_escape "$AUTH_PROVIDER")
+  esc_tunnel=$(yaml_escape "$TUNNEL_NAME")
+  esc_workdir=$(yaml_escape "$WORKING_DIR")
+  esc_host=$(yaml_escape "${host:-$(hostname)}")
+
+  # Subshell keeps the owner-only umask even after the job restores the user's umask
+  (
+    umask 077
+    {
+      printf 'host: "%s"\n' "$esc_host"
+      printf 'tunnel_state: "%s"\n' "$esc_status"
+      printf 'device_code: "%s"\n' "$esc_code"
+      printf 'auth_provider: "%s"\n' "$esc_provider"
+      printf 'tunnel_name: "%s"\n' "$esc_tunnel"
+      printf 'working_dir: "%s"\n' "$esc_workdir"
+    } > "$tmp_conn" && mv -f "$tmp_conn" "$CONN_FILE"
+  )
+}
+
+# Wait briefly for OOD's wrapper to create initial connection.yml so we never race create_yml
+WAIT_CONN=0
+while [ ! -f "$CONN_FILE" ] && [ "$WAIT_CONN" -lt "$CONN_FILE_WAIT_SECS" ]; do
+  sleep 1
+  WAIT_CONN=$((WAIT_CONN + 1))
+done
+
+if [ -n "$DATA_STORAGE_ROOT" ]; then
+  if ! { mkdir -p "$DATA_STORAGE_ROOT" && chmod 0700 "$DATA_STORAGE_ROOT"; }; then
+    echo "$(date): ERROR: Unable to create or secure VS Code data directory '${DATA_STORAGE_ROOT}'."
+    write_state "DATA_DIR_ERROR" ""
+    exit 1
+  fi
+fi
+
+if ! { mkdir -p "$MASTER_CLI_DIR" "$ACTIVE_DIR" && chmod 0700 "$MASTER_CLI_DIR" "$ACTIVE_DIR"; }; then
+  echo "$(date): ERROR: Unable to create CLI state directories ('${MASTER_CLI_DIR}', '${ACTIVE_DIR}')."
+  write_state "DATA_DIR_ERROR" ""
+  exit 1
+fi
+
+if [ -n "$SERVER_DATA_DIR" ]; then
+  if ! { mkdir -p "$SERVER_DATA_DIR" && chmod 0700 "$SERVER_DATA_DIR"; }; then
+    echo "$(date): ERROR: Unable to create server data directory '${SERVER_DATA_DIR}'."
+    write_state "DATA_DIR_ERROR" ""
+    exit 1
+  fi
+fi
+
+if [ -n "$EXTENSIONS_DIR" ]; then
+  if ! { mkdir -p "$EXTENSIONS_DIR" && chmod 0700 "$EXTENSIONS_DIR"; }; then
+    echo "$(date): ERROR: Unable to create extensions directory '${EXTENSIONS_DIR}'."
+    write_state "DATA_DIR_ERROR" ""
+    exit 1
+  fi
+fi
+
+# Global CLI flag; the CLI does not read DO_NOT_TRACK-style environment variables
+CODE_GLOBAL_ARGS=(--disable-telemetry)
+
+echo "$(date): Initializing VS Code Remote Tunnel session..."
+write_state "INITIALIZING" ""
+
+# -----------------------------------------------------------------------------
+# STAGE 1: Environment Modules & VS Code CLI Discovery
+# -----------------------------------------------------------------------------
+if [ -n "$VSCODE_MODULE" ] || [ -n "$EXTRA_MODULES" ]; then
+  if command -v module >/dev/null 2>&1; then
+    if [ -n "$VSCODE_MODULE" ]; then
+      echo "$(date): Loading VS Code module: ${VSCODE_MODULE}"
+      read -r -a VSCODE_MOD_ARGS <<< "$VSCODE_MODULE"
+      module load "${VSCODE_MOD_ARGS[@]}" || {
+        echo "$(date): ERROR: Failed to load VS Code module '${VSCODE_MODULE}'."
+        write_state "MODULE_ERROR" ""
+        exit 1
+      }
+    fi
+    if [ -n "$EXTRA_MODULES" ]; then
+      echo "$(date): Loading additional modules: ${EXTRA_MODULES}"
+      read -r -a EXTRA_MOD_ARGS <<< "$EXTRA_MODULES"
+      module load "${EXTRA_MOD_ARGS[@]}" || {
+        echo "$(date): ERROR: Failed to load additional modules '${EXTRA_MODULES}'."
+        write_state "MODULE_ERROR" ""
+        exit 1
+      }
+    fi
+  else
+    echo "$(date): ERROR: Modules requested, but 'module' command is not available in this environment."
+    write_state "MODULE_ERROR" ""
+    exit 1
+  fi
+fi
+
+if [ -n "${VSCODE_CLI_PATH:-}" ] && [ -d "${VSCODE_CLI_PATH}" ]; then
+  export PATH="${VSCODE_CLI_PATH}:$PATH"
+fi
+
+if ! command -v code >/dev/null 2>&1; then
+  if [ -x "${CLI_BIN_DIR}/code" ]; then
+    export PATH="${CLI_BIN_DIR}:$PATH"
+  elif [ -x "${CLI_BIN_BASE}/code" ] && "${CLI_BIN_BASE}/code" --version >/dev/null 2>&1; then
+    export PATH="${CLI_BIN_BASE}:$PATH"
+  elif [ "$AUTO_DOWNLOAD_CLI" = "1" ]; then
+    echo "$(date): 'code' CLI not found on PATH. Downloading standalone VS Code CLI (${ARCH})..."
+    if [ -n "$VSCODE_TARGET" ] && command -v curl >/dev/null 2>&1; then
+      if ! { mkdir -p "$CLI_BIN_BASE" "$CLI_BIN_DIR" && chmod 0700 "$CLI_BIN_BASE" "$CLI_BIN_DIR"; }; then
+        echo "$(date): ERROR: Failed to create ${CLI_BIN_DIR}."
+        write_state "CLI_MISSING_ERROR" ""
+        exit 1
+      fi
+      TMP_ARCHIVE="$(mktemp "${CLI_BIN_DIR}/vscode-cli.XXXXXX.tar.gz")" || {
+        echo "$(date): ERROR: Failed to allocate temporary archive in ${CLI_BIN_DIR}."
+        write_state "CLI_MISSING_ERROR" ""
+        exit 1
+      }
+      DOWNLOAD_URL="https://code.visualstudio.com/sha/download?build=stable&os=${VSCODE_TARGET}"
+      if curl -fsSL --connect-timeout "$CURL_CONNECT_TIMEOUT_SECS" --max-time "$CURL_MAX_TIME_SECS" -o "$TMP_ARCHIVE" "$DOWNLOAD_URL" && tar -xzf "$TMP_ARCHIVE" -C "$CLI_BIN_DIR"; then
+        rm -f "$TMP_ARCHIVE"
+        chmod 0700 "${CLI_BIN_DIR}/code" 2>/dev/null || true
+        export PATH="${CLI_BIN_DIR}:$PATH"
+        echo "$(date): Installed standalone VS Code CLI at ${CLI_BIN_DIR}/code"
+      else
+        rm -f "$TMP_ARCHIVE"
+        echo "$(date): WARNING: Standalone VS Code CLI download failed (check outbound HTTPS access on compute node)."
+      fi
+    fi
+  fi
+fi
+
+if ! command -v code >/dev/null 2>&1; then
+  echo "$(date): ERROR: 'code' CLI binary not found. Provide a module, VSCODE_CLI_PATH, or enable auto-download."
+  write_state "CLI_MISSING_ERROR" ""
+  exit 1
+fi
+
+echo "$(date): Using VS Code CLI: $(command -v code) ($(code --version 2>/dev/null | head -n 1))"
+
+# -----------------------------------------------------------------------------
+# STAGE 2: Stale Sandbox Cleanup & Quota-Safe Deterministic Tunnel Slot Naming
+# -----------------------------------------------------------------------------
+echo "$(date): Checking active CLI sandboxes..."
+ACTIVE_TUNNEL_NAMES=""
+for dir in "$ACTIVE_DIR"/*; do
+  [ -d "$dir" ] || continue
+  [ "$dir" = "$CURRENT_CLI_DIR" ] && continue
+
+  if [ -f "$dir/.heartbeat" ] && [ -n "$(find "$dir/.heartbeat" -mmin "-${STALE_HEARTBEAT_MINS}" 2>/dev/null)" ]; then
+    echo "$(date): Active session detected in $(basename "$dir"); leaving intact."
+    if [ -f "$dir/.tunnel_name" ]; then
+      EXISTING_NAME="$(cat "$dir/.tunnel_name" 2>/dev/null || true)"
+      ACTIVE_TUNNEL_NAMES="${ACTIVE_TUNNEL_NAMES} ${EXISTING_NAME} "
+    fi
+  else
+    echo "$(date): Removing stale session sandbox $(basename "$dir")..."
+    rm -rf "$dir"
+  fi
+done
+
+# Microsoft Dev Tunnels enforces a strict per-account limit (10 registered tunnels).
+# Instead of minting unbounded 'ood-<user>-<jobid>' names that leak tunnel quota,
+# reuse deterministic slots ('ood-<user>-2' .. 'ood-<user>-9') when concurrent jobs
+# run, and mark any overflow/random fallback tunnel for automatic deregistration on exit.
+UNREGISTER_ON_EXIT=0
+if [ "$CUSTOM_TUNNEL_SET" -eq 0 ] && [[ "$ACTIVE_TUNNEL_NAMES" == *" ${TUNNEL_NAME} "* ]]; then
+  SELECTED_SLOT_NAME=""
+  for SLOT in 2 3 4 5 6 7 8 9; do
+    PREFIX_MAX=$((TUNNEL_NAME_MAX_LEN - ${#SLOT} - 1))
+    SLOT_PREFIX=$(printf '%s' "$TUNNEL_NAME" | cut -c1-"$PREFIX_MAX" | sed -E 's/-+$//')
+    CANDIDATE="${SLOT_PREFIX}-${SLOT}"
+    if [[ "$ACTIVE_TUNNEL_NAMES" != *" ${CANDIDATE} "* ]]; then
+      SELECTED_SLOT_NAME="$CANDIDATE"
+      break
+    fi
+  done
+
+  if [ -n "$SELECTED_SLOT_NAME" ]; then
+    TUNNEL_NAME="$SELECTED_SLOT_NAME"
+  else
+    JOB_SUFFIX=$(printf '%s' "$SAFE_JOB_ID" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]//g' | tail -c 4)
+    [ -z "$JOB_SUFFIX" ] && JOB_SUFFIX="alt"
+    PREFIX_MAX=$((TUNNEL_NAME_MAX_LEN - ${#JOB_SUFFIX} - 1))
+    SLOT_PREFIX=$(printf '%s' "$TUNNEL_NAME" | cut -c1-"$PREFIX_MAX" | sed -E 's/-+$//')
+    TUNNEL_NAME="${SLOT_PREFIX}-${JOB_SUFFIX}"
+    UNREGISTER_ON_EXIT=1
+  fi
+  echo "$(date): Default tunnel name already active in another job; using '${TUNNEL_NAME}' for this session."
+fi
+REQUESTED_TUNNEL_NAME="$TUNNEL_NAME"
+
+# -----------------------------------------------------------------------------
+# STAGE 3: Authentication
+# -----------------------------------------------------------------------------
+echo "$(date): Checking authentication status for provider '${AUTH_PROVIDER}'..."
+AUTH_STATUS="$(code tunnel user show "${CODE_GLOBAL_ARGS[@]}" --cli-data-dir "${MASTER_CLI_DIR}" 2>&1 || true)"
+AUTH_STATUS_LOWER="$(printf '%s' "$AUTH_STATUS" | tr '[:upper:]' '[:lower:]')"
+
+if [[ "$AUTH_STATUS_LOWER" == *"logged in"* ]] && [[ "$AUTH_STATUS_LOWER" != *"not logged in"* ]] && [[ "$AUTH_STATUS_LOWER" == *"${AUTH_PROVIDER}"* ]]; then
+  echo "$(date): Cached '${AUTH_PROVIDER}' credential found in master CLI profile."
+else
+  echo "$(date): Starting device-code login for provider '${AUTH_PROVIDER}'..."
+  rm -f "${STAGED_ROOT}/raw_login.log"
+
+  code tunnel user login "${CODE_GLOBAL_ARGS[@]}" --provider "${AUTH_PROVIDER}" --cli-data-dir "${MASTER_CLI_DIR}" > "${STAGED_ROOT}/raw_login.log" 2>&1 &
+  LOGIN_PID=$!
+
+  COUNTER=0
+  DEVICE_CODE=""
+  while [ "$COUNTER" -lt "$AUTH_CODE_TIMEOUT_SECS" ]; do
+    if [ -f "${STAGED_ROOT}/raw_login.log" ]; then
+      DEVICE_CODE="$(sed -nE 's/.*(use code |enter the code )([A-Z0-9-]+).*/\2/p' "${STAGED_ROOT}/raw_login.log" | head -n 1)"
+      if [ -n "$DEVICE_CODE" ]; then
+        echo "$(date): Obtained device verification code: ${DEVICE_CODE}"
+        write_state "WAITING_AUTH" "$DEVICE_CODE"
+        break
+      fi
+    fi
+    if ! kill -0 "$LOGIN_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 1
+    COUNTER=$((COUNTER + 1))
+  done
+
+  if [ -z "$DEVICE_CODE" ]; then
+    echo "$(date): ERROR: Failed to obtain device verification code within ${AUTH_CODE_TIMEOUT_SECS}s."
+    cat "${STAGED_ROOT}/raw_login.log" 2>/dev/null || true
+    write_state "TIMEOUT_ERROR" ""
+    kill "$LOGIN_PID" 2>/dev/null || true
+    exit 1
+  fi
+
+  if ! wait "$LOGIN_PID"; then
+    echo "$(date): ERROR: Device-code login failed or expired."
+    write_state "AUTH_FAILED" ""
+    exit 1
+  fi
+
+  echo "$(date): Authentication completed successfully."
+fi
+
+write_state "STARTING_TUNNEL" ""
+
+# -----------------------------------------------------------------------------
+# STAGE 4: Sandbox Preparation & Tunnel Launch
+# -----------------------------------------------------------------------------
+if ! { mkdir -p "$CURRENT_CLI_DIR" && chmod 0700 "$CURRENT_CLI_DIR"; }; then
+  echo "$(date): ERROR: Failed to create per-job sandbox ${CURRENT_CLI_DIR}."
+  write_state "TUNNEL_ERROR" ""
+  exit 1
+fi
+cp -a "${MASTER_CLI_DIR}/." "${CURRENT_CLI_DIR}/" || {
+  echo "$(date): ERROR: Failed to copy master CLI state into ${CURRENT_CLI_DIR}."
+  write_state "TUNNEL_ERROR" ""
+  exit 1
+}
+printf '%s\n' "$TUNNEL_NAME" > "${CURRENT_CLI_DIR}/.tunnel_name"
+touch "${CURRENT_CLI_DIR}/.heartbeat"
+
+(
+  while kill -0 $$ 2>/dev/null; do
+    touch "${CURRENT_CLI_DIR}/.heartbeat" 2>/dev/null || break
+    sleep "$HEARTBEAT_INTERVAL_SECS"
+  done
+) &
+HEARTBEAT_PID=$!
+
+TUNNEL_PID=""
+CLEANED_UP=0
+cleanup_session() {
+  [ "$CLEANED_UP" -eq 1 ] && return
+  CLEANED_UP=1
+  echo "$(date): Cleaning up VS Code Tunnel session..."
+  if [ -n "${TUNNEL_PID:-}" ]; then
+    kill "$TUNNEL_PID" 2>/dev/null || true
+    wait "$TUNNEL_PID" 2>/dev/null || true
+  fi
+  if [ "$UNREGISTER_ON_EXIT" -eq 1 ] && [ -d "$CURRENT_CLI_DIR" ]; then
+    echo "$(date): Deregistering ephemeral tunnel '${TUNNEL_NAME}' to preserve account tunnel quota..."
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 10 code tunnel "${CODE_GLOBAL_ARGS[@]}" --cli-data-dir "${CURRENT_CLI_DIR}" unregister >/dev/null 2>&1 || true
+    else
+      code tunnel "${CODE_GLOBAL_ARGS[@]}" --cli-data-dir "${CURRENT_CLI_DIR}" unregister >/dev/null 2>&1 || true
+    fi
+  fi
+  if [ -n "${HEARTBEAT_PID:-}" ]; then kill "$HEARTBEAT_PID" 2>/dev/null || true; fi
+  rm -rf "$CURRENT_CLI_DIR" 2>/dev/null || true
+}
+trap cleanup_session EXIT
+# Exit after cleanup on signals (scheduler cancel/walltime) instead of resuming the script
+trap 'cleanup_session; exit 143' INT TERM HUP
+
+cd "$WORKING_DIR" || {
+  echo "$(date): ERROR: Unable to enter working directory '${WORKING_DIR}'."
+  write_state "TUNNEL_ERROR" ""
+  exit 1
+}
+
+# Bound Node.js / libuv worker threads to allocated job cores on shared high-core-count
+# HPC nodes unless the user or a module already configured UV_THREADPOOL_SIZE.
+if [ -z "${UV_THREADPOOL_SIZE:-}" ] && [[ "$ALLOC_CORES" =~ ^[0-9]+$ ]]; then
+  UV_THREADS=$((ALLOC_CORES * 2))
+  [ "$UV_THREADS" -lt 4 ] && UV_THREADS=4
+  [ "$UV_THREADS" -gt 32 ] && UV_THREADS=32
+  export UV_THREADPOOL_SIZE="$UV_THREADS"
+fi
+
+TUNNEL_ARGS=(
+  tunnel
+  "${CODE_GLOBAL_ARGS[@]}"
+  # Accepts https://aka.ms/vscode-server-license on the user's behalf (disclosed in info.md.erb)
+  --accept-server-license-terms
+  --cli-data-dir "${CURRENT_CLI_DIR}"
+  --name "${TUNNEL_NAME}"
+)
+
+if [ -n "$SERVER_DATA_DIR" ]; then
+  TUNNEL_ARGS+=(--server-data-dir "${SERVER_DATA_DIR}")
+fi
+
+if [ -n "$EXTENSIONS_DIR" ]; then
+  TUNNEL_ARGS+=(--extensions-dir "${EXTENSIONS_DIR}")
+fi
+
+echo "$(date): Launching VS Code Tunnel '${TUNNEL_NAME}' in ${WORKING_DIR}..."
+rm -f "${STAGED_ROOT}/tunnel.log"
+# Restore the user's umask so files created from VS Code get normal permissions;
+# the CLI sandbox and staged logs remain protected by their 0700 directories.
+umask "$ORIG_UMASK"
+code "${TUNNEL_ARGS[@]}" > "${STAGED_ROOT}/tunnel.log" 2>&1 &
+TUNNEL_PID=$!
+
+READY_WAIT=0
+MAX_WAIT="$TUNNEL_READY_TIMEOUT_SECS"
+TUNNEL_IS_READY=0
+SURFACED_REAUTH_CODE=""
+
+while [ "$READY_WAIT" -lt "$MAX_WAIT" ]; do
+  if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+    echo "$(date): ERROR: 'code tunnel' exited unexpectedly during startup."
+    cat "${STAGED_ROOT}/tunnel.log" 2>/dev/null
+    write_state "TUNNEL_ERROR" ""
+    exit 1
+  fi
+
+  if [ -f "${STAGED_ROOT}/tunnel.log" ]; then
+    # The CLI prints the tunnel's web URL (https://vscode.dev/tunnel/<name>/...) once it is listening
+    if grep -qE "vscode\.dev/tunnel/" "${STAGED_ROOT}/tunnel.log" 2>/dev/null; then
+      TUNNEL_IS_READY=1
+      break
+    fi
+
+    # Handle expired/revoked cached credentials when 'code tunnel' requests re-authentication
+    REAUTH_CODE="$(sed -nE 's/.*(use code |enter the code )([A-Z0-9-]+).*/\2/p' "${STAGED_ROOT}/tunnel.log" | tail -n 1)"
+    if [ -n "$REAUTH_CODE" ] && [ "$REAUTH_CODE" != "$SURFACED_REAUTH_CODE" ]; then
+      echo "$(date): Cached token expired; surfacing new verification code: ${REAUTH_CODE}"
+      SURFACED_REAUTH_CODE="$REAUTH_CODE"
+      MAX_WAIT="$REAUTH_READY_TIMEOUT_SECS"
+      write_state "WAITING_AUTH" "$REAUTH_CODE"
+    fi
+  fi
+
+  sleep 1
+  READY_WAIT=$((READY_WAIT + 1))
+done
+
+if [ "$TUNNEL_IS_READY" -ne 1 ]; then
+  echo "$(date): ERROR: Timed out waiting for tunnel '${TUNNEL_NAME}' to register with relay."
+  cat "${STAGED_ROOT}/tunnel.log" 2>/dev/null
+  write_state "TUNNEL_ERROR" ""
+  exit 1
+fi
+
+# If the requested name is held by another tunnel that is online (e.g. on the user's
+# laptop), the CLI silently picks a random name. Use the name it actually registered
+# and mark that random one-off registration for cleanup when the batch job ends.
+ACTUAL_TUNNEL_NAME="$(sed -nE 's#.*vscode\.dev/tunnel/([^/[:space:]]+).*#\1#p' "${STAGED_ROOT}/tunnel.log" | tail -n 1)"
+if [ -n "$ACTUAL_TUNNEL_NAME" ] && [ "$ACTUAL_TUNNEL_NAME" != "$TUNNEL_NAME" ]; then
+  echo "$(date): WARNING: Tunnel name '${TUNNEL_NAME}' was in use; the CLI registered '${ACTUAL_TUNNEL_NAME}' instead."
+  TUNNEL_NAME="$ACTUAL_TUNNEL_NAME"
+  printf '%s\n' "$TUNNEL_NAME" > "${CURRENT_CLI_DIR}/.tunnel_name"
+  if [ "$TUNNEL_NAME" != "$REQUESTED_TUNNEL_NAME" ]; then
+    UNREGISTER_ON_EXIT=1
+  fi
+fi
+
+# Persist refreshed token back to master profile if re-authentication occurred
+if [ -n "$SURFACED_REAUTH_CODE" ] && [ -f "${CURRENT_CLI_DIR}/token.json" ]; then
+  cp -f "${CURRENT_CLI_DIR}/token.json" "${MASTER_CLI_DIR}/token.json" 2>/dev/null
+  chmod 0600 "${MASTER_CLI_DIR}/token.json" 2>/dev/null
+fi
+
+echo "$(date): Tunnel '${TUNNEL_NAME}' is ready."
+write_state "READY" ""
+
+wait "$TUNNEL_PID"

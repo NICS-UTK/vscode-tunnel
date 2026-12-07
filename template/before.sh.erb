@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+<%- require "shellwords" -%>
+# NOTE: This file is sourced into the job's main shell by Open OnDemand.
+# Do not change shell options or the umask here; they would leak into the
+# user's VS Code session.
+
+# Export Lmod's shell function to child processes when it is defined
+[[ $(type -t module) == "function" ]] && export -f module
+
+RAW_WORKING_DIR=<%= context.working_dir.to_s.strip.shellescape %>
+if [ -z "$RAW_WORKING_DIR" ]; then
+  INIT_WORKING_DIR="$HOME"
+elif [ -d "$RAW_WORKING_DIR" ]; then
+  INIT_WORKING_DIR="$RAW_WORKING_DIR"
+elif [ -f "$RAW_WORKING_DIR" ]; then
+  INIT_WORKING_DIR=$(dirname "$RAW_WORKING_DIR")
+else
+  INIT_WORKING_DIR="$HOME"
+fi
+
+RAW_PROVIDER=<%= context.auth_provider.to_s.strip.downcase.shellescape %>
+if [ "$RAW_PROVIDER" = "microsoft" ]; then
+  INIT_AUTH_PROVIDER="microsoft"
+else
+  INIT_AUTH_PROVIDER="github"
+fi
+if [ -n "${OOD_VSCODE_AUTH_PROVIDERS:-}" ]; then
+  INIT_ALLOWED_LC=",$(printf '%s' "${OOD_VSCODE_AUTH_PROVIDERS}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]'),"
+  if [[ "$INIT_ALLOWED_LC" != *",${INIT_AUTH_PROVIDER},"* ]]; then
+    if [[ "$INIT_ALLOWED_LC" == *",github,"* ]]; then
+      INIT_AUTH_PROVIDER="github"
+    elif [[ "$INIT_ALLOWED_LC" == *",microsoft,"* ]]; then
+      INIT_AUTH_PROVIDER="microsoft"
+    fi
+  fi
+fi
+
+RAW_TUNNEL=<%= context.tunnel_name.to_s.strip.shellescape %>
+if [ -z "$RAW_TUNNEL" ]; then
+  RAW_TUNNEL="${OOD_VSCODE_TUNNEL_PREFIX:-ood}-${USER}"
+fi
+# VS Code limits tunnel names to 20 characters; keep lowercase letters, digits, hyphens
+INIT_TUNNEL_NAME_MAX=20
+INIT_TUNNEL_CLEAN=$(printf '%s' "$RAW_TUNNEL" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/-+/-/g; s/^-+//; s/-+$//')
+INIT_TUNNEL_NAME=$(printf '%s' "$INIT_TUNNEL_CLEAN" | cut -c1-"$INIT_TUNNEL_NAME_MAX" | sed -E 's/-+$//')
+[ -z "$INIT_TUNNEL_NAME" ] && INIT_TUNNEL_NAME="ood-tunnel"
+
+# OOD's create_yml helper writes "key: $value" verbatim, so pre-quote values as
+# YAML single-quoted scalars to keep connection.yml valid for any path.
+yaml_squote() {
+  local s=${1//\'/\'\'}
+  printf "'%s'" "$s"
+}
+
+# Initial connection.yml values (template/script.sh rewrites the file as the session progresses)
+tunnel_state=$(yaml_squote "INITIALIZING")
+device_code=$(yaml_squote "")
+auth_provider=$(yaml_squote "$INIT_AUTH_PROVIDER")
+tunnel_name=$(yaml_squote "$INIT_TUNNEL_NAME")
+working_dir=$(yaml_squote "$INIT_WORKING_DIR")
+export tunnel_state device_code auth_provider tunnel_name working_dir

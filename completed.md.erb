@@ -1,0 +1,24 @@
+<%-
+  # Rendered by the dashboard after the job ends, with the session as the binding.
+  # The job script exits on fatal errors, which ends the job, so this is the only
+  # place a user can see why a session failed.
+  last_state = begin
+    conn = staged_root.join("connection.yml")
+    conn.file? ? (YAML.safe_load(conn.read) || {})["tunnel_state"].to_s : ""
+  rescue StandardError
+    ""
+  end
+  failure_hint = {
+    "DATA_DIR_ERROR"    => "The VS Code data or state directory could not be created (check your `$HOME` or selected scratch path permissions and disk/inode quota in `output.log`).",
+    "MODULE_ERROR"      => "A requested environment module could not be loaded. Check the module names on the launch form (`module spider NAME`).",
+    "CLI_MISSING_ERROR" => "The `code` CLI was not found and could not be downloaded. Specify a VS Code CLI module, enable auto-download, or ask your administrator to install the VS Code CLI.",
+    "TIMEOUT_ERROR"     => "The VS Code CLI did not return a device verification code. The compute node may lack outbound HTTPS access to GitHub/Microsoft; see `raw_login.log`.",
+    "AUTH_FAILED"       => "Device-code sign-in failed, expired, or was blocked by institutional policy (use GitHub sign-in if Microsoft Entra device-code sign-in is disabled). Launch a new session and complete sign-in within 15 minutes.",
+    "TUNNEL_ERROR"      => "The tunnel failed to start or register with the relay service; see `tunnel.log` and `output.log`."
+  }[last_state]
+-%>
+<%- if failure_hint -%>
+**This VS Code Tunnel session failed to start.** <%= ERB::Util.html_escape(failure_hint) %> Logs are in the session directory linked above.
+<%- else -%>
+Your VS Code Tunnel session has ended. Your sign-in remains cached in `~/.vscode/cli-master` for future sessions. If the session stopped unexpectedly (for example, due to exceeding requested memory or walltime), check `output.log` and `tunnel.log` in the session directory linked above.
+<%- end -%>

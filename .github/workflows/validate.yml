@@ -1,0 +1,73 @@
+name: Validate OOD App
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ruby, Python PyYAML, and ShellCheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ruby shellcheck python3-yaml
+
+      - name: Validate YAML, ERB rendering, Bash syntax, and Redcarpet HTML safety
+        run: |
+          python3 - <<'EOF'
+          import os, pathlib, re, subprocess, tempfile, yaml
+
+          for yml in ["manifest.yml", "appverse.yml"]:
+              data = yaml.safe_load(pathlib.Path(yml).read_text())
+              assert isinstance(data, dict), f"{yml} failed to parse as YAML mapping"
+              print(f"YAML OK: {yml}")
+
+          for env_case in [
+              {},
+              {"OOD_VSCODE_AUTH_PROVIDERS": "github", "OOD_VSCODE_ALLOW_CLI_DOWNLOAD": "false"},
+              {"OOD_VSCODE_AUTH_PROVIDERS": "microsoft", "OOD_VSCODE_DATA_DIR": "/scratch/%u", "USER": "alice", "OOD_VSCODE_DEFAULT_MEM_GB": "16"},
+              {"OOD_VSCODE_DEFAULT_MEM_GB": "cluster"},
+          ]:
+              env = {**os.environ, **env_case}
+              rendered_form = subprocess.check_output(
+                  ["ruby", "-rerb", "-rjson", "-e", 'puts ERB.new(File.read("form.yml.erb"), trim_mode: "-").result'],
+                  env=env,
+                  text=True,
+              )
+              data = yaml.safe_load(rendered_form)
+              assert isinstance(data, dict) and "form" in data and "attributes" in data
+          print("ERB + YAML OK: form.yml.erb (all site-policy ENV permutations)")
+
+          for erb_path in pathlib.Path(".").rglob("*.erb"):
+              txt = erb_path.read_text()
+              opens = len(re.findall(r"<%", txt))
+              closes = len(re.findall(r"%>", txt))
+              assert opens == closes, f"Unbalanced ERB tags in {erb_path}: {opens} != {closes}"
+              print(f"ERB balance OK: {erb_path}")
+
+          for sh_erb in ["template/before.sh.erb", "template/script.sh.erb"]:
+              raw = pathlib.Path(sh_erb).read_text()
+              rendered = re.sub(r"<%-.*?-%>", "", raw, flags=re.S)
+              rendered = re.sub(r"<%=.*?%>", "'test_value'", rendered, flags=re.S)
+              with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+                  f.write(rendered)
+                  tmp_sh = f.name
+              subprocess.run(["bash", "-n", tmp_sh], check=True)
+              subprocess.run(["shellcheck", "-s", "bash", "-S", "info", tmp_sh], check=True)
+              pathlib.Path(tmp_sh).unlink()
+              print(f"Bash + ShellCheck (-S info) OK: {sh_erb}")
+
+          view_raw = pathlib.Path("view.html.erb").read_text()
+          assert "<script" not in view_raw.lower(), "view.html.erb must remain script-free for OOD CSP compatibility"
+          view_body = re.sub(r"<%-.*?-%>\n?", "", view_raw, flags=re.S)
+          assert "\n\n" not in view_body.strip(), "Blank lines inside view.html.erb break Redcarpet HTML block parsing"
+          print("view.html.erb CSP + Redcarpet safety OK")
+          EOF

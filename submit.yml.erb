@@ -1,0 +1,67 @@
+---
+batch_connect:
+  template: "basic"
+  conn_params:
+    - tunnel_state
+    - device_code
+    - auth_provider
+    - tunnel_name
+    - working_dir
+
+<%-
+  cores  = num_cores.to_s.strip.empty? ? 1 : [num_cores.to_i, 1].max
+  gpus   = num_gpus.to_s.strip.empty? ? 0 : [num_gpus.to_i, 0].max
+  mem_gb = (respond_to?(:memory_gb) && !memory_gb.to_s.strip.empty?) ? [memory_gb.to_i, 0].max : 0
+  slurm_gpu_style = ENV.fetch("OOD_VSCODE_SLURM_GPU_FLAG", "gpus").strip.downcase
+  adapter = begin
+    OodAppkit.clusters[cluster].job_config[:adapter].to_s
+  rescue StandardError
+    "slurm"
+  end
+-%>
+<%- if ["pbspro", "torque", "lsf", "slurm"].include?(adapter) -%>
+script:
+  <%- case adapter -%>
+  <%- when "pbspro" -%>
+  native:
+    - "-l"
+    - "select=1:ncpus=<%= cores.to_i %><%- if mem_gb.to_i > 0 -%>:mem=<%= mem_gb.to_i %>gb<%- end -%><%- if gpus.to_i > 0 -%>:ngpus=<%= gpus.to_i %><%- end -%>"
+  <%- when "torque" -%>
+  native:
+    - "-l"
+    - "nodes=1:ppn=<%= cores.to_i %><%- if gpus.to_i > 0 -%>:gpus=<%= gpus.to_i %><%- end -%>"
+    <%- if mem_gb.to_i > 0 -%>
+    - "-l"
+    - "mem=<%= mem_gb.to_i %>gb"
+    <%- end -%>
+  <%- when "lsf" -%>
+  native:
+    - "-n"
+    - "<%= cores.to_i %>"
+    - "-R"
+    - "span[hosts=1]"
+    <%- if mem_gb.to_i > 0 -%>
+    - "-R"
+    - "rusage[mem=<%= mem_gb.to_i %>GB]"
+    <%- end -%>
+    <%- if gpus.to_i > 0 -%>
+    - "-gpu"
+    - "num=<%= gpus.to_i %>"
+    <%- end -%>
+  <%- when "slurm" -%>
+  native:
+    - "--nodes=1"
+    - "--ntasks=1"
+    - "--cpus-per-task=<%= cores.to_i %>"
+    <%- if mem_gb.to_i > 0 -%>
+    - "--mem=<%= mem_gb.to_i %>G"
+    <%- end -%>
+    <%- if gpus.to_i > 0 -%>
+    <%- if slurm_gpu_style == "gres" -%>
+    - "--gres=gpu:<%= gpus.to_i %>"
+    <%- else -%>
+    - "--gpus=<%= gpus.to_i %>"
+    <%- end -%>
+    <%- end -%>
+  <%- end -%>
+<%- end -%>

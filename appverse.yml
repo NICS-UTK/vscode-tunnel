@@ -1,0 +1,20 @@
+---
+title: "VS Code Remote Tunnel"
+description: "Launch an official Visual Studio Code Remote Tunnel on an HPC compute node via Open OnDemand, connecting directly from VS Code Desktop or vscode.dev."
+software: "Visual Studio Code"
+app_type: "batch-connect-basic"
+implementation_tags:
+  - "batch connect"
+  - "gpu-enabled"
+  - "modules"
+tags:
+  - "vscode"
+  - "ide"
+  - "remote-tunnel"
+  - "slurm"
+  - "pbs"
+maintainer:
+  name: "Tom Krobatsch"
+  support_url: "https://github.com/NICS-UTK/vscode-tunnel/issues"
+website: "https://github.com/NICS-UTK/vscode-tunnel"
+docs: "https://github.com/NICS-UTK/vscode-tunnel#readme"

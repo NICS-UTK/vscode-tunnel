@@ -1,0 +1,14 @@
+---
+name: VS Code Remote Tunnel
+category: Interactive Apps
+subcategory: Servers
+role: batch_connect
+icon: fa://code
+description: |
+  This app launches an official [VS Code Remote Tunnel] on a compute node,
+  allowing you to connect directly from your local [VS Code] desktop IDE or
+  in your browser via [vscode.dev] without requiring open inbound compute-node ports.
+
+  [VS Code]: https://code.visualstudio.com/
+  [VS Code Remote Tunnel]: https://code.visualstudio.com/docs/remote/tunnels
+  [vscode.dev]: https://vscode.dev/

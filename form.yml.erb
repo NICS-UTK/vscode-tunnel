@@ -1,0 +1,127 @@
+<%-
+  raw_providers    = ENV.fetch("OOD_VSCODE_AUTH_PROVIDERS", "github,microsoft").downcase.split(",").map(&:strip)
+  allow_github     = raw_providers.include?("github")
+  allow_microsoft  = raw_providers.include?("microsoft")
+  allow_github     = true if !allow_github && !allow_microsoft
+  show_auth_select = allow_github && allow_microsoft
+  forced_provider  = allow_microsoft && !allow_github ? "microsoft" : "github"
+
+  allow_download   = !["0", "false", "no", "off"].include?(ENV.fetch("OOD_VSCODE_ALLOW_CLI_DOWNLOAD", "true").strip.downcase)
+  raw_data_dir     = ENV.fetch("OOD_VSCODE_DATA_DIR", "").strip
+  current_user     = ENV["USER"].to_s.strip
+  default_data_dir = current_user.empty? ? raw_data_dir : raw_data_dir.gsub("%u", current_user)
+
+  raw_default_mem = ENV.fetch("OOD_VSCODE_DEFAULT_MEM_GB", "8").strip
+  default_mem     = ["", "0", "none", "cluster"].include?(raw_default_mem.downcase) ? "" : raw_default_mem.to_i.to_s
+  default_mem     = "" if default_mem == "0"
+-%>
+---
+title: "VS Code Remote Tunnel"
+cluster: "*"
+
+form:
+  - auto_accounts
+  - auto_queues
+  - auth_provider
+  - working_dir
+  - data_dir
+  - tunnel_name
+  - vscode_module
+  - extra_modules
+  - auto_download_cli
+  - bc_num_hours
+  - num_cores
+  - memory_gb
+  - num_gpus
+  - bc_email_on_started
+
+attributes:
+  auth_provider:
+    widget: "<%= show_auth_select ? "select" : "hidden_field" %>"
+    label: "Authentication Provider"
+    <%- unless show_auth_select -%>
+    value: "<%= forced_provider %>"
+    <%- end -%>
+    help: "Account used to authorize the tunnel. Sign in to VS Code on your computer with the same account. Note: Microsoft accepts work/school (Entra ID) accounts only, and some institutions disable Microsoft device-code sign-in (use GitHub if blocked)."
+    options:
+    <%- if allow_github -%>
+      - ["GitHub", "github"]
+    <%- end -%>
+    <%- if allow_microsoft -%>
+      - ["Microsoft (work or school account)", "microsoft"]
+    <%- end -%>
+
+  working_dir:
+    widget: "path_selector"
+    label: "Working Directory"
+    data-target-file-type: dirs
+    readonly: false
+    help: "Select your project directory; defaults to your home directory ($HOME)."
+
+  data_dir:
+    widget: "path_selector"
+    label: "VS Code Data & Extensions Directory (Optional)"
+    data-target-file-type: dirs
+    readonly: false
+    value: <%= default_data_dir.to_json %>
+    help: "Scratch or work directory to store VS Code Server binaries, extensions, and downloaded CLI (~1-5 GB and many small files in a '.vscode-tunnel' subfolder) so $HOME quotas are not exhausted. Leave blank to use $HOME."
+
+  # Patterns are single-quoted YAML so the backslashes reach the browser. Browsers
+  # compile the HTML pattern attribute with the RegExp 'v' flag, which requires '-'
+  # and '/' inside character classes to be escaped.
+  tunnel_name:
+    widget: "text_field"
+    label: "Tunnel Name (Optional)"
+    pattern: '[a-zA-Z0-9\-]{0,20}'
+    help: "Custom tunnel identifier (letters, numbers, and hyphens; max 20 characters). Leave blank to use 'ood-<username>'."
+
+  vscode_module:
+    widget: "text_field"
+    label: "VS Code CLI Module (Optional)"
+    pattern: '[a-zA-Z0-9_.\/+\-]*'
+    cacheable: true
+    help: "Environment module providing the 'code' CLI (e.g., 'code' or 'vscode/1.96'). Leave blank if 'code' is on PATH or auto-downloaded."
+
+  extra_modules:
+    widget: "text_field"
+    label: "Additional Modules to Load (Optional)"
+    pattern: '[a-zA-Z0-9_.\/+ \-]*'
+    cacheable: false
+    help: "Space-separated list of additional environment modules to load into the session."
+
+  auto_download_cli:
+    widget: "<%= allow_download ? "check_box" : "hidden_field" %>"
+    label: "Auto-download standalone VS Code CLI if not installed on compute node"
+    value: "<%= allow_download ? "1" : "0" %>"
+    unchecked_value: "0"
+    help: "Downloads the official Linux VS Code CLI when no module or system 'code' binary is found (requires outbound HTTPS access on the compute node)."
+
+  num_cores:
+    widget: "number_field"
+    label: "Number of CPU Cores"
+    help: "Number of CPU cores to allocate on a single compute node."
+    min: 1
+    step: 1
+    value: 2
+    required: true
+    cacheable: false
+
+  memory_gb:
+    widget: "number_field"
+    label: "Memory (GB, Optional)"
+    help: "RAM to allocate in GB (at least 8 GB is recommended for VS Code Server and language servers). Leave blank to use the cluster default."
+    min: 1
+    step: 1
+    value: <%= default_mem.to_json %>
+    required: false
+    cacheable: false
+
+  num_gpus:
+    widget: "number_field"
+    label: "Number of GPUs"
+    help: "Number of GPUs to allocate (set to 0 for CPU-only sessions)."
+    min: 0
+    step: 1
+    value: 0
+    required: true
+    cacheable: false
