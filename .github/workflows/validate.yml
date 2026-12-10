@@ -13,12 +13,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Install Ruby, Python PyYAML, and ShellCheck
+      - name: Ensure Ruby, Python PyYAML, and ShellCheck are installed
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ruby shellcheck python3-yaml
+          if ! command -v ruby >/dev/null || ! command -v shellcheck >/dev/null || ! python3 -c "import yaml" 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ruby shellcheck python3-yaml
+          fi
 
       - name: Validate YAML, ERB rendering, Bash syntax, and Redcarpet HTML safety
         run: |
